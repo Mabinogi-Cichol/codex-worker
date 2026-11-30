@@ -157,6 +157,52 @@ def _resolve_model(model_arg: str) -> str:
     return str(pool[0]["slug"])
 
 
+def _truncate_text(text: str, limit: int = 160) -> str:
+    """Collapse newlines and truncate long inline log fields."""
+    one_line = " ".join(text.split())
+    if len(one_line) <= limit:
+        return one_line
+    return one_line[: limit - 3] + "..."
+
+
+def _format_item_event(stage: str, item: dict[str, Any]) -> str | None:
+    """Format a non-message item lifecycle event as a concise single log line."""
+    item_type = item.get("type")
+    if item_type == "commandExecution":
+        raw_cmd = item.get("command")
+        if isinstance(raw_cmd, list):
+            cmd_text = " ".join(str(part) for part in raw_cmd)
+        else:
+            cmd_text = str(raw_cmd or "")
+        cmd_text = _truncate_text(cmd_text)
+        if stage == "started":
+            return f"[cmd] {cmd_text}"
+        if stage == "completed":
+            exit_code = item.get("exitCode")
+            suffix = f" exit={exit_code}" if exit_code is not None else ""
+            return f"[cmd done{suffix}] {cmd_text}"
+    elif item_type == "fileChange" and stage == "completed":
+        paths: list[str] = []
+        for ch in item.get("changes") or []:
+            if isinstance(ch, str):
+                paths.append(ch)
+            elif isinstance(ch, dict) and ch.get("path"):
+                paths.append(str(ch["path"]))
+        if paths:
+            return f"[file] {', '.join(paths)}"
+    elif item_type == "mcpToolCall" and stage == "started":
+        server = item.get("server") or "mcp"
+        tool = item.get("tool") or ""
+        return f"[mcp] {server}.{tool}".rstrip(".")
+    elif item_type == "webSearch" and stage == "started":
+        query = _truncate_text(str(item.get("query") or ""))
+        return f"[search] {query}"
+    elif item_type == "collabAgentToolCall" and stage == "started":
+        tool = item.get("tool") or item.get("name") or "subagent"
+        return f"[subagent] {tool}"
+    return None
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run a single-shot Codex task via `codex app-server`."
@@ -199,6 +245,11 @@ def _parse_args() -> argparse.Namespace:
         choices=["never", "on-request", "untrusted"],
         help="审批策略（默认 never）",
     )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="静默模式：不实时打印提示词与过程输出，仅在结束时输出汇总",
+    )
     args = parser.parse_args()
     if not args.resolve_only and not args.cd:
         parser.error("the following arguments are required: -C/--cd")
@@ -215,9 +266,9 @@ def _normalize_cwd(path_str: str) -> str:
 
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
     if hasattr(sys.stderr, "reconfigure"):
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 
     args = _parse_args()
     if "astra" in args.model.lower() and not args.allow_astra:
@@ -343,6 +394,20 @@ def main() -> int:
         if not thread_id:
             raise RuntimeError(f"未能从 {thread_method} 响应中解析出 threadId: {thread_result}")
 
+        live = not args.quiet
+        streaming_agent_msg = False
+        printed_agent_msg = False
+
+        if live:
+            print("=== CODEX SESSION ===", flush=True)
+            print(f"THREAD_ID: {thread_id}", flush=True)
+            print(f"MODEL: {actual_model}", flush=True)
+            print(f"CWD: {cwd}", flush=True)
+            print(f"SANDBOX: {args.sandbox}", flush=True)
+            print("=== PROMPT ===", flush=True)
+            print(prompt_text.rstrip("\r\n"), flush=True)
+            print("=== CODEX OUTPUT ===", flush=True)
+
         _send_json(
             proc,
             {
@@ -357,21 +422,55 @@ def main() -> int:
         )
         _, pending = _wait_response(proc, 3)
 
+        def _flush_streaming_newline() -> None:
+            nonlocal streaming_agent_msg
+            if streaming_agent_msg:
+                print("", flush=True)
+                streaming_agent_msg = False
+
         def handle_notification(note: dict[str, Any]) -> bool:
-            nonlocal last_message, status, turn_error
+            nonlocal last_message, status, turn_error, streaming_agent_msg, printed_agent_msg
             method = note.get("method")
             params = note.get("params") or {}
-            if method == "item/completed":
+            if method == "item/started":
+                if live:
+                    line = _format_item_event("started", params.get("item") or {})
+                    if line:
+                        _flush_streaming_newline()
+                        print(line, flush=True)
+            elif method == "item/completed":
                 item = params.get("item") or {}
                 if item.get("type") == "agentMessage":
                     text = item.get("text")
                     if isinstance(text, str):
                         last_message = text
+                    if live:
+                        if streaming_agent_msg:
+                            _flush_streaming_newline()
+                            printed_agent_msg = True
+                        elif isinstance(text, str) and text:
+                            print(text, flush=True)
+                            printed_agent_msg = True
+                elif live:
+                    line = _format_item_event("completed", item)
+                    if line:
+                        _flush_streaming_newline()
+                        print(line, flush=True)
             elif method == "item/agentMessage/delta":
                 delta = params.get("delta")
                 if isinstance(delta, str):
                     delta_chunks.append(delta)
+                    if live:
+                        print(delta, end="", flush=True)
+                        streaming_agent_msg = True
+                        printed_agent_msg = True
+            elif method == "error":
+                if live:
+                    _flush_streaming_newline()
+                    print(f"[error] {params}", flush=True)
             elif method == "turn/completed" and params.get("threadId") == thread_id:
+                if live:
+                    _flush_streaming_newline()
                 turn = params.get("turn") or {}
                 status = str(turn.get("status") or "unknown")
                 turn_error = turn.get("error")
@@ -426,12 +525,14 @@ def main() -> int:
         out_path.write_text(last_message, encoding="utf-8")
         output_target = str(out_path)
 
+    if not args.quiet:
+        print("=== SUMMARY ===", flush=True)
     print(f"THREAD_ID: {thread_id}")
     print(f"MODEL: {actual_model}")
     print(f"SOURCE: {source_str}")
     print(f"STATUS: {status}")
     print(f"OUTPUT_FILE: {output_target}")
-    if not args.output_last_message and last_message:
+    if not args.output_last_message and last_message and (args.quiet or not printed_agent_msg):
         print(last_message)
 
     if status != "completed":
