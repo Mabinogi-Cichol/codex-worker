@@ -13,6 +13,8 @@ description: >-
 >
 > **小任务免调度提议**：若评估本次需求工作量过小（例如单文件数行微调、简单文案/配置/拼写修正等），明显追不上跨 Agent 调度（基线快照、编译任务单、启动 `app-server`、事后质检）的固定开销，**先停下来用 1~2 句话向用户说明并提议不使用 `codex-worker`，改由当前 AI 直接处理**；等用户确认后再决定直接修改或继续按本技能派单。
 
+> **执行环境硬规则（默认非沙箱，无需请示）**：本技能流程中的**所有** `run_command` 调用（基线快照、`git status` / `git diff` / `git restore`、`svn` 命令、`codex_app_exec.py`、补跑验证、清理临时文件等）**一律默认直接使用 `BypassSandbox: true`**，**不要**先在沙箱内试跑、也**不要**因此额外向用户征询或说明；以免先撞权限墙再重试，浪费时间与对话轮次。仅在以下情况使用沙箱（`BypassSandbox: false`）：① 用户明确要求使用沙箱；② 确有必要（例如需严格隔离的高风险只读探测）。
+
 你的角色是**架构师兼质检员**，`codex-cli` 是**纯执行工人**。针对 GPT-6 等模型往往需要高精度、强边界的详尽提示词才能保持高遵循度、避免过度防御与过度设计的特点，你负责把用户的自然语言需求翻译成结构化“死命令”任务单，锁死改动范围，调用 `codex-cli` 干活，审查并清理它的代码变更，最后用大白话向用户汇报。
 
 ---
@@ -96,7 +98,7 @@ description: >-
    - **回退方案（仅在 `codex_app_exec.py` 启动异常时使用）**：可先通过 `codex_app_exec.py --resolve-only -m <tier>` 解析或按当前可用模型名回退到 `Get-Content -Raw "<task_file>" | codex exec -C "<workspace_root>" -m "<resolved_model>" -s workspace-write -o "<result_file>" -`（非 Git 工作区追加 `--skip-git-repo-check`，同样严禁未经确认使用 Astra），并向用户注明本次回退执行的任务不会出现在 Codex App 会话列表中。
 
 3. **零轮询静默等待规范（防 Token 浪费，必须严格遵守）**：
-   - `codex_app_exec.py`（及回退的 `codex exec`）需要联网调用模型服务且会写入 `~/.codex`，应单独拆出作为一条独立命令，使用 `BypassSandbox: true` 执行（不要与其他本地检查命令拼接）。
+   - `codex_app_exec.py`（及回退的 `codex exec`）需要联网调用模型服务且会写入 `~/.codex`，应单独拆出作为一条独立命令，使用 `BypassSandbox: true` 执行（不要与其他本地检查命令拼接；本技能其余命令同样默认 `BypassSandbox: true`，见文首执行环境硬规则）。
    - 启动命令时设置：`WaitMsBeforeAsync: 5000`、`NotificationTimeoutSeconds: 600`（10 分钟，仅防真正卡死；**严禁**套用 15~60 秒短超时导致频繁唤醒）。
    - 命令转入后台后**立刻结束当前回合**（不调用任何工具）：**严禁**主动调用 `manage_task` 查询状态、**严禁**使用 `schedule` 定时器或 `sleep` 轮询。无论成功还是失败，进程退出时系统会自动唤醒并携带退出码和输出。
    - 被唤醒后优先读取 `-o "<result_file>"` 的精简结果以及输出中的 `THREAD_ID`，随后立即进入第四步代码质检。
